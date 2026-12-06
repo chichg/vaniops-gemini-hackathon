@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>VaniOPS | Voice-Powered Network Field Copilot</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-900 text-slate-100 min-h-screen flex flex-col items-center p-4 md:p-6">
+
+  <!-- Header -->
+  <header class="w-full max-w-4xl flex justify-between items-center py-4 border-b border-slate-700">
+    <div>
+      <h1 class="text-xl md:text-2xl font-bold tracking-tight text-emerald-400">VaniOPS <span class="text-xs bg-emerald-950 text-emerald-300 border border-emerald-800 px-2 py-0.5 rounded ml-1">Live Demo</span></h1>
+      <p class="text-xs md:text-sm text-slate-400">Vernacular Voice AI for Data Center Hardware Troubleshooting</p>
+    </div>
+    <div class="text-right">
+      <span class="text-xs font-mono text-slate-400">Team: DishaYantra AI</span>
+      <div id="statusBadge" class="text-xs text-rose-400 font-semibold">● Disconnected</div>
+    </div>
+  </header>
+
+  <!-- Main Grid -->
+  <main class="w-full max-w-4xl grid grid-cols-1 md:grid-cols-3 gap-6 mt-6">
+    <div class="bg-slate-800 p-5 rounded-xl border border-slate-700 flex flex-col justify-between">
+      <div>
+        <h2 class="text-lg font-semibold text-slate-200 mb-3">Field Controls</h2>
+        
+        <button id="sessionBtn" onclick="toggleSession()" class="w-full py-3 px-4 rounded-lg font-semibold text-white bg-emerald-600 hover:bg-emerald-500 transition shadow-lg flex items-center justify-center space-x-2">
+          <span id="btnIcon">🎙️</span>
+          <span id="btnText">Start Live Session</span>
+        </button>
+
+        <div class="mt-6 space-y-3">
+          <div class="text-xs font-mono text-slate-400">SESSION HUD</div>
+          <div class="bg-slate-900 p-3 rounded-lg border border-slate-800 space-y-2 text-xs md:text-sm font-mono">
+            <div><span class="text-slate-500">Gateway:</span> <span class="text-slate-300">Cloud Run</span></div>
+            <div><span class="text-slate-500">Device Mode:</span> <span id="hudDevice" class="text-slate-300">Mobile/Desktop Ready</span></div>
+            <div><span class="text-slate-500">Noise Filter:</span> <span class="text-emerald-400">Active (120Hz HPF)</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="mt-6 pt-4 border-t border-slate-700 text-xs text-slate-400">
+        <p class="font-semibold text-slate-300 mb-1">Spoken Prompts to Try (Hinglish):</p>
+        <ul class="list-disc list-inside space-y-1">
+          <li>"Leaf-02 switch mein port 1/12 down hai, Rx power low error aa raha hai."</li>
+          <li>"Transceiver spare stock mein check karo."</li>
+          <li>"P1 ticket create kar do."</li>
+          <li>"Haan, proceed karo."</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="md:col-span-2 bg-slate-800 p-5 rounded-xl border border-slate-700 flex flex-col">
+      <div class="flex justify-between items-center mb-3">
+        <h2 class="text-lg font-semibold text-slate-200">Live Transcript & Grounded Actions</h2>
+        <span class="text-xs text-slate-400">Sub-second Audio Loop</span>
+      </div>
+
+      <div id="logs" class="flex-1 bg-slate-950 p-4 rounded-lg border border-slate-800 font-mono text-xs overflow-y-auto space-y-3 h-80">
+        <div class="text-slate-500">[System] Ready to start hands-free voice session. Tap 'Start Live Session'.</div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    // Automatically select the secure WebSocket endpoint matching current host
+    const isHttps = window.location.protocol === "https:";
+    const WS_URL = `${isHttps ? "wss:" : "ws:"}//${window.location.host}/ws/live-troubleshoot`;
+    
+    let isConnected = false;
+    let ws = null;
+    let inputAudioCtx = null;
+    let outputAudioCtx = null;
+    let micStream = null;
+    let scriptProcessor = null;
+    let nextStartTime = 0;
+
+    function log(msg, type="info") {
+      const logs = document.getElementById("logs");
+      const el = document.createElement("div");
+      if (type === "agent") el.className = "text-emerald-400 font-semibold";
+      else if (type === "tool") el.className = "text-amber-400";
+      else el.className = "text-slate-400";
+      el.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+      logs.appendChild(el);
+      logs.scrollTop = logs.scrollHeight;
+    }
+
+    async function toggleSession() {
+      if (isConnected) {
+        stopSession();
+      } else {
+        await startSession();
+      }
+    }
+
+    async function startSession() {
+      try {
+        log("Activating audio engine...", "info");
+
+        // Unlock AudioContext immediately inside user click handler (required for iOS Safari & Android)
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        inputAudioCtx = new AudioContextClass();
+        outputAudioCtx = new AudioContextClass({ sampleRate: 24000 });
+
+        if (inputAudioCtx.state === "suspended") await inputAudioCtx.resume();
+        if (outputAudioCtx.state === "suspended") await outputAudioCtx.resume();
+
+        nextStartTime = outputAudioCtx.currentTime;
+
+        // Mobile-safe audio constraints (no hardcoded sampleRate)
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+          }
+        });
+
+        const source = inputAudioCtx.createMediaStreamSource(micStream);
+        const filter = inputAudioCtx.createBiquadFilter();
+        filter.type = "highpass";
+        filter.frequency.value = 120;
+
+        scriptProcessor = inputAudioCtx.createScriptProcessor(4096, 1, 1);
+        source.connect(filter);
+        filter.connect(scriptProcessor);
+        scriptProcessor.connect(inputAudioCtx.destination);
+
+        log(`Connecting to ${WS_URL}...`, "info");
+        ws = new WebSocket(WS_URL);
+        ws.binaryType = "arraybuffer";
+
+        ws.onopen = () => {
+          isConnected = true;
+          document.getElementById("statusBadge").textContent = "● Connected (Live)";
+          document.getElementById("statusBadge").className = "text-xs text-emerald-400 font-semibold";
+          document.getElementById("btnText").textContent = "Stop Session";
+          document.getElementById("btnIcon").textContent = "⏹️";
+          document.getElementById("sessionBtn").className = "w-full py-3 px-4 rounded-lg font-semibold text-white bg-rose-600 hover:bg-rose-500 transition shadow-lg flex items-center justify-center space-x-2";
+          log("Connected! Speak symptoms in Hindi, English, or Hinglish.", "agent");
+        };
+
+        const targetSampleRate = 16000;
+        const currentSampleRate = inputAudioCtx.sampleRate;
+
+        scriptProcessor.onaudioprocess = (e) => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            const inputData = e.inputBuffer.getChannelData(0);
+            
+            // Downsample gracefully to 16kHz for Gemini
+            let downsampledData;
+            if (currentSampleRate === targetSampleRate) {
+              downsampledData = inputData;
+            } else {
+              const ratio = currentSampleRate / targetSampleRate;
+              const newLength = Math.round(inputData.length / ratio);
+              downsampledData = new Float32Array(newLength);
+              for (let i = 0; i < newLength; i++) {
+                downsampledData[i] = inputData[Math.round(i * ratio)];
+              }
+            }
+
+            const pcm16 = new Int16Array(downsampledData.length);
+            for (let i = 0; i < downsampledData.length; i++) {
+              pcm16[i] = Math.max(-1, Math.min(1, downsampledData[i])) * 0x7FFF;
+            }
+            ws.send(pcm16.buffer);
+          }
+        };
+
+        ws.onmessage = async (event) => {
+          if (event.data instanceof ArrayBuffer) {
+            playPcmChunk(event.data);
+          }
+        };
+
+        ws.onerror = (err) => {
+          log("WebSocket connection interrupted.", "tool");
+        };
+
+        ws.onclose = () => {
+          stopSession();
+        };
+
+      } catch (err) {
+        log("Microphone error: " + err.message, "tool");
+      }
+    }
+
+    function playPcmChunk(arrayBuffer) {
+      if (!outputAudioCtx) return;
+      const int16Array = new Int16Array(arrayBuffer);
+      const float32Array = new Float32Array(int16Array.length);
+      for (let i = 0; i < int16Array.length; i++) {
+        float32Array[i] = int16Array[i] / 0x7FFF;
+      }
+      
+      const audioBuffer = outputAudioCtx.createBuffer(1, float32Array.length, 24000);
+      audioBuffer.getChannelData(0).set(float32Array);
+      
+      const bufferSource = outputAudioCtx.createBufferSource();
+      bufferSource.buffer = audioBuffer;
+      bufferSource.connect(outputAudioCtx.destination);
+      
+      const currentTime = outputAudioCtx.currentTime;
+      if (nextStartTime < currentTime) {
+        nextStartTime = currentTime;
+      }
+      bufferSource.start(nextStartTime);
+      nextStartTime += audioBuffer.duration;
+    }
+
+    function stopSession() {
+      isConnected = false;
+      if (ws) { ws.close(); ws = null; }
+      if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+      if (scriptProcessor) { scriptProcessor.disconnect(); scriptProcessor = null; }
+      if (inputAudioCtx) { inputAudioCtx.close(); inputAudioCtx = null; }
+      if (outputAudioCtx) { outputAudioCtx.close(); outputAudioCtx = null; }
+
+      document.getElementById("statusBadge").textContent = "● Disconnected";
+      document.getElementById("statusBadge").className = "text-xs text-rose-400 font-semibold";
+      document.getElementById("btnText").textContent = "Start Live Session";
+      document.getElementById("btnIcon").textContent = "🎙️";
+      document.getElementById("sessionBtn").className = "w-full py-3 px-4 rounded-lg font-semibold text-white bg-emerald-600 hover:bg-emerald-500 transition shadow-lg flex items-center justify-center space-x-2";
+      log("Session stopped.", "info");
+    }
+  </script>
+</body>
+</html>
